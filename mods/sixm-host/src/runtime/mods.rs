@@ -289,7 +289,13 @@ pub fn install(blake3_hex: &str, base: usize, exe: &Path) -> Result<(), String> 
     }
 }
 
-/// The SixM client. Other DLLs in a flat folder belong to Neo's own loader.
+/// The subfolder of the client's folder for other native mods. No runner
+/// scans it, so a mod there is loaded once, by us: under a runner that has no
+/// native-mod loader of its own (such as VODKA) this is the only way one runs.
+const MODS_SUBFOLDER: &str = "sixm-mods";
+
+/// The SixM client, then the native mods in `sixm-mods`. Other DLLs in a
+/// flat folder belong to Neo's own loader.
 fn dlls(folder: &Path) -> Vec<PathBuf> {
     let mut files: Vec<_> = match std::fs::read_dir(folder) {
         Ok(entries) => entries
@@ -304,6 +310,24 @@ fn dlls(folder: &Path) -> Vec<PathBuf> {
             Vec::new()
         }
     };
+    files.sort();
+    files.extend(subfolder_mods(&folder.join(MODS_SUBFOLDER)));
+    files
+}
+
+/// The DLLs in `sixm-mods`, sorted. A missing folder is the usual case and
+/// says nothing; another `sixm.dll` or `sixm_host.dll` there is never loaded.
+fn subfolder_mods(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut files: Vec<_> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("dll")))
+        .filter(|p| {
+            p.file_name().is_some_and(|n| !n.eq_ignore_ascii_case("sixm.dll") && !n.eq_ignore_ascii_case("sixm_host.dll"))
+        })
+        .collect();
     files.sort();
     files
 }
@@ -322,6 +346,29 @@ mod loader_tests {
         std::fs::remove_file(dir.join("sixm.dll")).unwrap();
         std::fs::remove_file(dir.join("another_native_mod.dll")).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn native_mods_load_from_the_sixm_mods_subfolder_after_the_client() {
+        let dir = std::env::temp_dir().join(format!("sixm-subfolder-scan-test-{}", std::process::id()));
+        let sub = dir.join(super::MODS_SUBFOLDER);
+        std::fs::create_dir_all(sub.join("nested.dll")).unwrap(); // a folder, not a mod
+        std::fs::write(dir.join("sixm.dll"), []).unwrap();
+        std::fs::write(dir.join("flat_mod.dll"), []).unwrap();
+        for name in ["b_mod.dll", "A_MOD.DLL", "notes.txt", "sixm.dll", "SIXM_HOST.dll"] {
+            std::fs::write(sub.join(name), []).unwrap();
+        }
+        assert_eq!(super::dlls(&dir), vec![dir.join("sixm.dll"), sub.join("A_MOD.DLL"), sub.join("b_mod.dll")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_sixm_mods_subfolder_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("sixm-no-subfolder-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("sixm.dll"), []).unwrap();
+        assert_eq!(super::dlls(&dir), vec![dir.join("sixm.dll")]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
