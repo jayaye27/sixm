@@ -168,9 +168,12 @@ The first six functions below are limited to the named resources. The rest requi
 | `race.ghost_only` | `{number}` or nil | Only `race`. The race's cars (shared object ids, up to 64): `race.ghost` makes only these ghosts. Nil: any shared car here, as before. Dropped when the resource stops. | `race.ghost_only({102, 103})` |
 | `race.ghost` | `bool` | Only `race`. True: every other shared car here (or each of `race.ghost_only`) passes through the race's car (or the one the player is in). False: each turns solid once it is 6 m from it. Dropped when the resource stops. | `race.ghost(true)` |
 | `race.world` | `{hour, minute, weather?, traffic?}` or nil | Only `race`. Holds this game's time (stopped), weather and traffic (`traffic=false` clears it, and the game's own vehicles within 300 m) to the race's; nil gives back the server's. Weather is one of the server's names. Bad values raise. Dropped when the resource stops. | `race.world({hour=21, minute=30, weather="rain", traffic=false})` |
-| `IsNuiReady` | none | Boolean: own page ready. | `IsNuiReady()` |
+| `IsNuiReady` | none | Boolean: own page can take messages (loaded, or not loaded yet and loads on use). False while it loads, after a failure and before the browser started. See [NUI](../../NUI.md). | `IsNuiReady()` |
 | `IsNuiFocused` | none | Boolean: own page holds focus. | `IsNuiFocused()` |
-| `SendNUIMessage` | `value` | Success and nil, or false and error. Up to 16 messages queued pending readiness. | `SendNUIMessage({open=true})` |
+| `SendNUIMessage` | `value` | Success and nil, or false and error. Loads the page if needed; up to 64 messages (2 MiB) wait for it. | `SendNUIMessage({open=true})` |
+| `SetNuiVisible` | `visible` | Boolean: applied. False hides the own page without unloading it; true shows (and loads) it. | `SetNuiVisible(false)` |
+| `SetNuiRect` | `left, top, width, height, pinned?` | Boolean: applied. Places the own page in part of the window, fractions 0 to 1; pinned draws it above unpinned pages. No numbers: full-window again. Other numbers: false. | `SetNuiRect(0.75, 0, 0.25, 0.4, true)` |
+| `SetNuiPersistent` | `keep` | Boolean: applied. True keeps the own page loaded (and loads it now); false lets it unload when idle. | `SetNuiPersistent(true)` |
 | `SetNuiFocus` | `keyboard, cursor` | Success and nil, or false and error. Release with both false. | `SetNuiFocus(true, true)` |
 | `SetNuiFocusKeepInput` | `keep` | Success and nil, or false and error. True removes explicit blocking, not keyboard duplication. | `SetNuiFocusKeepInput(false)` |
 | `RegisterNUICallback` | `name, fn` | Void. Up to 128 distinct names; re-register replaces. Use 1–96 ASCII letters, digits, dots, underscores or hyphens, except `.` and `..`. Reply once with `cb(value)`. | `RegisterNUICallback("ok", function(data,cb) cb({ok=true}) end)` |
@@ -187,6 +190,8 @@ Register host events with `on`. Handler results are ignored except for `impact`.
 | `player_left` | `p` | Similar departure record, not a final position. Client visibility changes need not be disconnects. | `on("player_left", function(p) print(p.id) end)` |
 | `tick` | none | Client frames, not a fixed rate. Use timers on the server. | `on("tick", fn)` |
 | `server_notice` | `text` | Client receives a server notice line. | `on("server_notice", print)` |
+| `nui_ready` | `reloaded` | Client, resources with a page: the page has loaded; `reloaded` is true when an earlier copy was unloaded (send its state again). | `on("nui_ready", function(again) end)` |
+| `nui_unloaded` | none | Client: the page was unloaded (idle, or it failed); it loads again on use. | `on("nui_unloaded", fn)` |
 | `impact` | `from, hit` | Server before forwarding an impact on another owner's entity. Return false to veto promptly; do not delay. | `on("impact", function(from, hit) if hit.kind=="push" then return false end end)` |
 
 `hit.target` is `{player=id}` or `{object=obj}`. Fields: `kind`, `damage`, `weapon` (numeric hash or 0, may lose precision), `bone` (unknown −1), `at` and `impulse` (three-number arrays), `ragdoll`. Server range checks by kind: melee/push 12 m, vehicle 40 m, explosion 60 m, bullet/other 300 m. See [protocol](../../crates/larp-net/src/proto.rs) and [server](../../crates/larp-net/src/server.rs).
