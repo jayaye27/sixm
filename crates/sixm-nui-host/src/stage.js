@@ -21,21 +21,32 @@ window.addEventListener('message', (e) => {
   const f = frameOf(e.source);
   if (!f || e.origin !== f.origin || e.data?.sixm !== 'hello') return;
   const channel = new MessageChannel();
-  f.port = channel.port1;
-  f.port.onmessage = ({data}) => fromPage(f, data);
+  const port = channel.port1;
+  f.port = port;
+  port.onmessage = ({data}) => fromPage(f, port, data);
   f.ports.push(f.port);
   while (f.ports.length > MAX_PORTS) { const old = f.ports.shift(); old.onmessage = null; old.close(); }
   f.el.contentWindow.postMessage({sixm: 'port'}, f.origin, [channel.port2]);
   for (const m of f.outbox.splice(0)) f.port.postMessage(m);
 });
-function fromPage(f, m) {
+// A page's callback ids start at 1 again after a reload (same frame, same
+// gen), so the host never sees them: each call gets the stage's own number,
+// unique for the frame's life, and its reply goes back only on the port it
+// came from, under the page's id. A reply for an earlier document then has
+// no caller to reach.
+const MAX_CALLS = 256;
+function fromPage(f, port, m) {
   if (frames.get(f.name) !== f || !m || typeof m !== 'object') return;
   if (m.t === 'loaded') {
     if (!f.ready) { f.ready = true; host({op: 'ready', name: f.name, gen: f.gen}); }
   } else if (m.t === 'call') {
     if (Number.isSafeInteger(m.id) && m.id > 0 && typeof m.route === 'string' && ROUTE.test(m.route)
       && m.route !== '.' && m.route !== '..') {
-      host({op: 'call', name: f.name, gen: f.gen, id: m.id, route: m.route, data: m.data ?? null});
+      const id = ++f.calls;
+      f.pending.set(id, {port, id: m.id});
+      // A page that never gets answers can't grow this without end.
+      if (f.pending.size > MAX_CALLS) f.pending.delete(f.pending.keys().next().value);
+      host({op: 'call', name: f.name, gen: f.gen, id, route: m.route, data: m.data ?? null});
     }
   }
 }
@@ -75,7 +86,7 @@ const stage = {
   mount(name, gen, url, origin, visible, rect, pinned, menu) {
     stage.remove(name);
     const el = document.createElement('iframe');
-    const f = {name, gen, origin, el, port: null, ports: [], outbox: [], ready: false,
+    const f = {name, gen, origin, el, port: null, ports: [], outbox: [], ready: false, calls: 0, pending: new Map(),
       visible: !!visible, rect: rect || null, pinned: !!pinned, menu: !!menu, order: ++order};
     el.name = name; // the bridge reads its resource name from here
     el.title = name;
@@ -100,7 +111,11 @@ const stage = {
   msg(name, data) { const f = frames.get(name); if (f) toPage(f, {t: 'msg', data}); },
   reply(name, gen, id, data) {
     const f = frames.get(name);
-    if (f && f.gen === gen) toPage(f, {t: 'reply', id, data});
+    const call = f && f.gen === gen ? f.pending.get(id) : undefined;
+    if (!call) return;
+    f.pending.delete(id);
+    // A port the frame has closed since takes nothing.
+    if (f.ports.includes(call.port)) call.port.postMessage({t: 'reply', id: call.id, data});
   },
   show(name, visible) { const f = frames.get(name); if (f) { f.visible = !!visible; layout(); } },
   place(name, rect, pinned) { const f = frames.get(name); if (f) { f.rect = rect || null; f.pinned = !!pinned; layout(); } },
