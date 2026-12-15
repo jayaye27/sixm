@@ -297,9 +297,16 @@ const MODS_SUBFOLDER: &str = "sixm-mods";
 /// The SixM client, then the native mods in `sixm-mods`. Other DLLs in a
 /// flat folder belong to Neo's own loader.
 fn dlls(folder: &Path) -> Vec<PathBuf> {
+    scan(folder).0
+}
+
+/// [`dlls`], and whether every folder and entry could be read: a failed read
+/// is no proof that a mod's DLL is gone, so the watcher unloads nothing then.
+fn scan(folder: &Path) -> (Vec<PathBuf>, bool) {
+    let mut complete = true;
     let mut files: Vec<_> = match std::fs::read_dir(folder) {
         Ok(entries) => entries
-            .flatten()
+            .filter_map(|e| e.map_err(|_| complete = false).ok())
             .map(|e| e.path())
             // Never reload this bridge or another native mod/plugin host that
             // Neo has already initialized from the shared flat folder.
@@ -307,20 +314,31 @@ fn dlls(folder: &Path) -> Vec<PathBuf> {
             .collect(),
         Err(e) => {
             tracing::warn!("mods: folder {} not read: {e}", folder.display());
+            complete = false;
             Vec::new()
         }
     };
     files.sort();
-    files.extend(subfolder_mods(&folder.join(MODS_SUBFOLDER)));
-    files
+    let (sub, sub_complete) = subfolder_mods(&folder.join(MODS_SUBFOLDER));
+    files.extend(sub);
+    (files, complete && sub_complete)
 }
 
-/// The DLLs in `sixm-mods`, sorted. A missing folder is the usual case and
-/// says nothing; another `sixm.dll` or `sixm_host.dll` there is never loaded.
-fn subfolder_mods(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+/// The DLLs in `sixm-mods`, sorted, and whether the folder could be read
+/// whole. A missing folder is the usual case: no mods, and complete. Another
+/// `sixm.dll` or `sixm_host.dll` there is never loaded.
+fn subfolder_mods(dir: &Path) -> (Vec<PathBuf>, bool) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), true),
+        Err(e) => {
+            tracing::warn!("mods: folder {} not read: {e}", dir.display());
+            return (Vec::new(), false);
+        }
+    };
+    let mut complete = true;
     let mut files: Vec<_> = entries
-        .flatten()
+        .filter_map(|e| e.map_err(|_| complete = false).ok())
         .map(|e| e.path())
         .filter(|p| p.is_file())
         .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("dll")))
@@ -329,7 +347,15 @@ fn subfolder_mods(dir: &Path) -> Vec<PathBuf> {
         })
         .collect();
     files.sort();
-    files
+    (files, complete)
+}
+
+/// The loaded mods whose DLL is gone: none when the scan was incomplete.
+fn gone_mods<'a>(loaded: impl Iterator<Item = (u32, &'a PathBuf)>, files: &[PathBuf], complete: bool) -> Vec<u32> {
+    if !complete {
+        return Vec::new();
+    }
+    loaded.filter(|(_, source)| !files.contains(source)).map(|(id, _)| id).collect()
 }
 
 #[cfg(test)]
@@ -359,6 +385,27 @@ mod loader_tests {
             std::fs::write(sub.join(name), []).unwrap();
         }
         assert_eq!(super::dlls(&dir), vec![dir.join("sixm.dll"), sub.join("A_MOD.DLL"), sub.join("b_mod.dll")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_incomplete_scan_unloads_nothing() {
+        let (a, b) = (std::path::PathBuf::from("x/sixm.dll"), std::path::PathBuf::from("x/sixm-mods/m.dll"));
+        let loaded = [(1, &a), (2, &b)];
+        // The subfolder could not be read: m.dll is not in the list, but stays.
+        assert!(super::gone_mods(loaded.into_iter(), &[a.clone()], false).is_empty());
+        // A complete scan without it: it is gone.
+        assert_eq!(super::gone_mods(loaded.into_iter(), &[a.clone()], true), vec![2]);
+    }
+
+    #[test]
+    fn a_missing_subfolder_is_a_complete_scan() {
+        let dir = std::env::temp_dir().join(format!("sixm-missing-subfolder-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("sixm.dll"), []).unwrap();
+        assert_eq!(super::scan(&dir), (vec![dir.join("sixm.dll")], true));
+        // The client's folder itself missing is not complete.
+        assert!(!super::scan(&dir.join("nowhere")).1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -518,7 +565,10 @@ fn as_mod<R>(id: u32, f: impl FnOnce() -> R) -> std::thread::Result<R> {
 /// whose DLL is gone. Returns what it did.
 fn watch(folder: &Path) -> Vec<String> {
     let mut did = Vec::new();
-    let files = dlls(folder);
+    let (files, complete) = scan(folder);
+    if !complete {
+        tracing::warn!("mods: the scan of {} was incomplete; no mod is unloaded this time", folder.display());
+    }
     let now = SystemTime::now();
     let settled = |t: Option<SystemTime>| t.and_then(|t| now.duration_since(t).ok()).is_some_and(|d| d >= SETTLED);
     let (changed, gone): (Vec<(u32, PathBuf)>, Vec<u32>) = {
@@ -531,7 +581,7 @@ fn watch(folder: &Path) -> Vec<String> {
                 (t.is_some() && t != l.changed && settled(t)).then(|| (l.id, l.source.clone()))
             })
             .collect();
-        let gone = m.loaded.iter().filter(|l| !files.contains(&l.source)).map(|l| l.id).collect();
+        let gone = gone_mods(m.loaded.iter().map(|l| (l.id, &l.source)), &files, complete);
         (changed, gone)
     };
     for id in gone {
